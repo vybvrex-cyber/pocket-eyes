@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Eyes</title>
+<style>
+:root{--bg:#0e1a2b;--panel:#16263d;--ink:#e8f1ff;--dim:#8ea3c0;--acc:#4cc9ff;--rec:#ff5d5d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:12px;max-width:560px;margin:auto}
+video{width:100%;aspect-ratio:4/3;object-fit:cover;background:#000;border-radius:14px;display:block}
+.row{display:flex;gap:10px;margin-top:10px}
+button{flex:1;border:0;border-radius:12px;padding:16px;font-size:18px;font-weight:700;background:var(--acc);color:#04202e}
+button.talk{background:var(--panel);color:var(--ink);border:2px solid var(--acc)}
+button.talk.rec{background:var(--rec);border-color:var(--rec);color:#fff}
+button:disabled{opacity:.5}
+input[type=text],input[type=password]{width:100%;padding:13px;border-radius:12px;border:2px solid var(--panel);background:var(--panel);color:var(--ink);font-size:16px}
+.send{flex:0 0 76px;padding:13px;font-size:16px}
+#out{margin-top:10px;background:#000;color:var(--acc);font:15px/1.35 ui-monospace,monospace;padding:12px;border-radius:12px;min-height:104px;white-space:pre-wrap;word-break:break-word}
+#st{color:var(--dim);font-size:14px;margin-top:8px;min-height:20px}
+label{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:15px;margin-top:10px}
+details{margin-top:14px;background:var(--panel);border-radius:12px;padding:12px}
+summary{font-weight:700}
+details label{display:block;margin-top:10px}
+details input{margin-top:4px}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div class="row">
+  <button id="look">Look</button>
+  <button id="talk" class="talk">Talk</button>
+</div>
+<div class="row">
+  <input id="txt" type="text" placeholder="Type a question (optional with Look)" enterkeyhint="send">
+  <button id="send" class="send">Send</button>
+</div>
+<label><input type="checkbox" id="both"> Also attach the camera view when I talk or type</label>
+<div id="st">Ready.</div>
+<div id="out">Answers show here and on the OLED.</div>
+
+<details id="set">
+  <summary>Settings</summary>
+  <label>OpenAI API key (saved only on this phone)
+    <input id="key" type="password" autocomplete="off" placeholder="sk-...">
+  </label>
+  <label>Relay topic (must match the ESP32 code)
+    <input id="topic" type="text">
+  </label>
+  <div class="row"><button id="save">Save</button></div>
+</details>
+
+<script>
+// ===== Change these if you want =====
+const CHAT_MODEL = "gpt-4o";                  // vision + accuracy
+const STT_MODEL  = "gpt-4o-mini-transcribe";  // speech to text
+const DEFAULT_TOPIC = "oled-pocket-7q4xk92m"; // must match ESP32 code
+// ====================================
+
+const SYS = `You are a pocket assistant. Your answer is shown on a tiny 128x64 OLED (21 characters per line, 8 lines).
+- Understand any phrasing, slang, typos and follow-up questions.
+- If given a photo: if it contains a question or problem (screen, paper, book, whiteboard), read it and answer it. If multiple choice, reply with the correct option first (e.g. "B: Mitochondria"), then one short reason. If there is no question, say what the object or scene is.
+- If the text in the photo is blurry or cut off, reply: Can't read it. Move closer.
+- If the user also asked something (typed or spoken), answer that, using the photo as context.
+- Lead with the answer. No intro, no filler.
+- Keep it under 120 characters unless the user asks for detail.
+- Plain text only. No markdown, emojis or special symbols.
+- If the question is unclear, ask one very short question back.
+- Reply in the same language as the user, but if that language needs special characters, use plain letters.`;
+
+const $ = id => document.getElementById(id);
+let KEY = localStorage.getItem("key") || "";
+let TOPIC = localStorage.getItem("topic") || DEFAULT_TOPIC;
+let hist = [];
+let busy = false;
+
+$("key").value = KEY; $("topic").value = TOPIC;
+if (!KEY) $("set").open = true;
+$("save").onclick = () => {
+  KEY = $("key").value.trim(); TOPIC = $("topic").value.trim() || DEFAULT_TOPIC;
+  localStorage.setItem("key", KEY); localStorage.setItem("topic", TOPIC);
+  $("set").open = false; status("Saved.");
+};
+const status = s => $("st").textContent = s;
+
+function clean(s) {
+  return s.normalize("NFKD")
+    .replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-").replace(/\u2026/g, "...")
+    .replace(/\*\*|__|`/g, "").replace(/[^\x20-\x7E\n]/g, "").trim();
+}
+function push(text) {
+  return fetch("https://ntfy.sh/" + encodeURIComponent(TOPIC), { method: "POST", body: text }).catch(() => status("Could not reach the relay."));
+}
+
+// ---- camera ----
+const cam = $("cam");
+navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false })
+  .then(s => cam.srcObject = s)
+  .catch(() => status("Camera blocked. Allow camera access for this site."));
+
+function frame() {
+  if (!cam.videoWidth) return null;
+  const k = Math.min(1, 1024 / Math.max(cam.videoWidth, cam.videoHeight));
+  const c = document.createElement("canvas");
+  c.width = Math.round(cam.videoWidth * k); c.height = Math.round(cam.videoHeight * k);
+  c.getContext("2d").drawImage(cam, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.85);
+}
+
+// ---- AI ----
+async function ask(text, img) {
+  if (!KEY) { $("set").open = true; status("Paste your API key first."); return; }
+  if (busy) return;
+  busy = true; document.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    status("Thinking...");
+    push("Thinking...");
+    const content = [{ type: "text", text: text || "Answer or identify what is in this photo." }];
+    if (img) content.push({ type: "image_url", image_url: { url: img, detail: "high" } });
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + KEY },
+      body: JSON.stringify({ model: CHAT_MODEL, messages: [{ role: "system", content: SYS }, ...hist, { role: "user", content }] })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error?.message || r.status);
+    const ans = clean(j.choices[0].message.content) || "No answer.";
+    hist.push({ role: "user", content: text || "[photo]" }, { role: "assistant", content: ans });
+    hist = hist.slice(-12);
+    $("out").textContent = ans;
+    await push(ans);
+    status("Done.");
+  } catch (e) {
+    const m = clean(String(e.message || e)).slice(0, 80);
+    status("Error: " + m); push("Error: " + m);
+  } finally {
+    busy = false; document.querySelectorAll("button").forEach(b => b.disabled = false);
+  }
+}
+
+// ---- buttons ----
+$("look").onclick = () => { const t = $("txt").value.trim(); $("txt").value = ""; ask(t, frame()); };
+const sendTyped = () => { const t = $("txt").value.trim(); if (!t) return; $("txt").value = ""; ask(t, $("both").checked ? frame() : null); };
+$("send").onclick = sendTyped;
+$("txt").onkeydown = e => { if (e.key === "Enter") sendTyped(); };
+
+// ---- voice ----
+let rec = null, chunks = [], micStream = null;
+$("talk").onclick = async () => {
+  if (busy) return;
+  if (rec) { rec.stop(); return; }
+  try { micStream = micStream || await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { status("Mic blocked. Allow microphone access for this site."); return; }
+  chunks = []; rec = new MediaRecorder(micStream);
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = async () => {
+    const blob = new Blob(chunks, { type: rec.mimeType });
+    const img = $("both").checked ? frame() : null;
+    rec = null; $("talk").classList.remove("rec"); $("talk").textContent = "Talk";
+    if (blob.size < 1500) { status("Didn't catch that."); return; }
+    status("Listening to it...");
+    try {
+      const ext = blob.type.includes("mp4") ? "m4a" : "webm";
+      const fd = new FormData(); fd.append("file", blob, "voice." + ext); fd.append("model", STT_MODEL);
+      const r = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: "Bearer " + KEY }, body: fd });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error?.message || r.status);
+      const t = (j.text || "").trim();
+      if (!t) { status("Didn't catch that."); return; }
+      $("out").textContent = "You: " + t;
+      ask(t, img);
+    } catch (e) { status("Error: " + clean(String(e.message || e)).slice(0, 80)); }
+  };
+  rec.start(); $("talk").classList.add("rec"); $("talk").textContent = "Stop"; status("Recording... tap Stop when done.");
+};
+</script>
+</body>
+</html>
